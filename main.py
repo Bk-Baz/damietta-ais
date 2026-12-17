@@ -3,6 +3,7 @@ import json
 import os
 import time
 import urllib.request
+from aiohttp import web
 import websockets
 
 WS_URL = "wss://ais.openwaters.io/v1/stream"
@@ -85,5 +86,23 @@ async def monitor_damietta():
             await asyncio.sleep(5)
 
 
+async def health_check(request):
+    return web.Response(text="Damietta AIS Monitor is running")
+
+
+async def main():
+    port = int(os.getenv("PORT", "10000"))
+    app = web.Application()
+    app.router.add_get("/", health_check)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"Health server listening on port {port}")
+
+    await monitor_damietta()
+
+
 if __name__ == "__main__":
-    asyncio.run(monitor_damietta())
+    asyncio.run(main())
