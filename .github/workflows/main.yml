@@ -24,4 +24,4 @@ jobs:
       - name: Run AIS Monitor
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-run: python -u main.py
+        run: python -u main.py
