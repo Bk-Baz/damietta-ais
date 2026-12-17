@@ -7,12 +7,14 @@ from aiohttp import web
 import websockets
 
 WS_URL = "wss://ais.openwaters.io/v1/stream"
-DAMIETTA_BBOX = [31.44, 31.73, 31.54, 31.83]
+# [lon_min, lat_min, lon_max, lat_max]
+DAMIETTA_BBOX = [31.70, 31.42, 31.90, 31.65]
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
 
 COOLDOWN_SECONDS = 6 * 3600
 last_seen = {}
 vessel_names = {}
+raw_event_logged = False
 
 
 def send_to_webhook(payload: dict):
@@ -32,21 +34,44 @@ def send_to_webhook(payload: dict):
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
+        print(f"[Webhook Sent] {payload['ship_name']} ({payload['mmsi']})")
     except Exception as e:
         print(f"[Webhook Error] {e}")
 
 
+def extract_event_data(ev: dict) -> dict:
+    for key in ("data", "payload", "event", "message"):
+        nested = ev.get(key)
+        if isinstance(nested, dict):
+            merged = {**ev, **nested}
+            return merged
+    return ev
+
+
 def handle_event(ev: dict):
-    mmsi = ev.get("mmsi")
+    global raw_event_logged
+    if not raw_event_logged:
+        print(f"[RAW EVENT] {ev}")
+        raw_event_logged = True
+
+    data = extract_event_data(ev)
+
+    mmsi = data.get("mmsi")
     if not mmsi:
         return
 
-    name = (ev.get("ship_name") or ev.get("name") or ev.get("vessel_name") or "").strip()
+    name = (
+        data.get("ship_name")
+        or data.get("name")
+        or data.get("vessel_name")
+        or ""
+    )
+    name = str(name).strip()
     if name:
         vessel_names[mmsi] = name
 
-    lat = ev.get("lat")
-    lon = ev.get("lon")
+    lat = data.get("lat")
+    lon = data.get("lon")
     if lat is None or lon is None:
         return
 
@@ -61,7 +86,8 @@ def handle_event(ev: dict):
         "ship_name": vessel_names.get(mmsi, "غير مسجل بعد"),
         "lat": lat,
         "lon": lon,
-        "timestamp": ev.get("timestamp") or time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now)),
+        "timestamp": data.get("timestamp")
+        or time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now)),
     }
 
     print(f"[{record['timestamp']}] {record['ship_name']} | MMSI: {record['mmsi']}")
@@ -72,15 +98,18 @@ async def monitor_damietta():
     sub_msg = {"type": "subscribe", "bbox": [DAMIETTA_BBOX], "snapshot": True}
     while True:
         try:
-            async with websockets.connect(WS_URL, ping_interval=20, ping_timeout=20) as ws:
+            async with websockets.connect(
+                WS_URL, ping_interval=20, ping_timeout=20
+            ) as ws:
                 await ws.send(json.dumps(sub_msg))
                 print("Subscribed to Damietta bbox:", DAMIETTA_BBOX)
                 async for frame in ws:
                     ev = json.loads(frame)
-                    if ev.get("type") == "event":
+                    ev_type = ev.get("type")
+                    if ev_type == "event":
                         handle_event(ev)
-                    elif ev.get("type") in ("welcome", "ack", "error"):
-                        print(f"[{ev.get('type').upper()}] {ev}")
+                    elif ev_type in ("welcome", "ack", "error"):
+                        print(f"[{ev_type.upper()}] {ev}")
         except Exception as e:
             print(f"[Connection Error] {e} — reconnecting in 5s...")
             await asyncio.sleep(5)
