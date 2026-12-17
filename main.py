@@ -1,25 +1,25 @@
 import asyncio
 import json
 import os
-import time
 import urllib.request
-from aiohttp import web
-import websockets
+from playwright.async_api import async_playwright
 
-WS_URL = "wss://ais.openwaters.io/v1/stream"
-# [lon_min, lat_min, lon_max, lat_max]
-DAMIETTA_BBOX = [31.70, 31.42, 31.90, 31.65]
+# نطاق ميناء دمياط والمنطقة البحرية أمامه
+MIN_LAT = 31.42
+MAX_LAT = 31.65
+MIN_LON = 31.70
+MAX_LON = 31.90
+
 WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
-
-COOLDOWN_SECONDS = 6 * 3600
-last_seen = {}
-vessel_names = {}
-raw_event_logged = False
+TARGET_URL = (
+    "https://www.marinetraffic.com/en/ais/home/"
+    "centerx:31.80/centery:31.53/zoom:11"
+)
 
 
 def send_to_webhook(payload: dict):
     if not WEBHOOK_URL:
-        print("[Info] WEBHOOK_URL not set yet.")
+        print("[Info] WEBHOOK_URL not set.")
         return
     try:
         data = json.dumps(payload).encode("utf-8")
@@ -28,110 +28,73 @@ def send_to_webhook(payload: dict):
             data=data,
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "damietta-ais-monitor/1.0",
+                "User-Agent": "damietta-ais-probe/1.0",
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
-        print(f"[Webhook Sent] {payload['ship_name']} ({payload['mmsi']})")
+        print(f"[Webhook Sent] {len(payload.get('vessels', []))} vessels")
     except Exception as e:
         print(f"[Webhook Error] {e}")
 
 
-def extract_event_data(ev: dict) -> dict:
-    for key in ("data", "payload", "event", "message"):
-        nested = ev.get(key)
-        if isinstance(nested, dict):
-            merged = {**ev, **nested}
-            return merged
-    return ev
+def looks_like_vessel_payload(text: str) -> bool:
+    keywords = ("SHIPNAME", "SHIP_ID", "MMSI", "LAT", "LON", "mmsi", "shipName")
+    return any(k in text for k in keywords)
 
 
-def handle_event(ev: dict):
-    global raw_event_logged
-    if not raw_event_logged:
-        print(f"[RAW EVENT] {ev}")
-        raw_event_logged = True
+async def run_probe():
+    captured_responses = 0
 
-    data = extract_event_data(ev)
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
+        context = await browser.new_context(
+            viewport={"width": 1366, "height": 768},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+        )
+        page = await context.new_page()
 
-    mmsi = data.get("mmsi")
-    if not mmsi:
-        return
+        async def on_response(response):
+            nonlocal captured_responses
+            url = response.url
+            content_type = response.headers.get("content-type", "")
+            if "json" in content_type or "marinetraffic" in url:
+                try:
+                    body = await response.text()
+                    if len(body) < 2_000_000 and looks_like_vessel_payload(body):
+                        captured_responses += 1
+                        print(
+                            f"[Candidate Response #{captured_responses}] "
+                            f"{url} (len={len(body)})"
+                        )
+                except Exception:
+                    pass
 
-    name = (
-        data.get("ship_name")
-        or data.get("name")
-        or data.get("vessel_name")
-        or ""
-    )
-    name = str(name).strip()
-    if name:
-        vessel_names[mmsi] = name
+        page.on("response", on_response)
 
-    lat = data.get("lat")
-    lon = data.get("lon")
-    if lat is None or lon is None:
-        return
+        print(f"Opening: {TARGET_URL}")
+        await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
+        await asyncio.sleep(12)
 
-    now = time.time()
-    if now - last_seen.get(mmsi, 0) < COOLDOWN_SECONDS:
-        return
+        title = await page.title()
+        body_snippet = (await page.inner_text("body"))[:300].replace("\n", " ")
+        print(f"[Page Title] {title}")
+        print(f"[Body Snippet] {body_snippet}")
+        print(f"[Summary] Captured {captured_responses} candidate responses.")
 
-    last_seen[mmsi] = now
-    record = {
-        "port": "Damietta",
-        "mmsi": mmsi,
-        "ship_name": vessel_names.get(mmsi, "غير مسجل بعد"),
-        "lat": lat,
-        "lon": lon,
-        "timestamp": data.get("timestamp")
-        or time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now)),
-    }
-
-    print(f"[{record['timestamp']}] {record['ship_name']} | MMSI: {record['mmsi']}")
-    send_to_webhook(record)
-
-
-async def monitor_damietta():
-    sub_msg = {"type": "subscribe", "bbox": [DAMIETTA_BBOX], "snapshot": True}
-    while True:
-        try:
-            async with websockets.connect(
-                WS_URL, ping_interval=20, ping_timeout=20
-            ) as ws:
-                await ws.send(json.dumps(sub_msg))
-                print("Subscribed to Damietta bbox:", DAMIETTA_BBOX)
-                async for frame in ws:
-                    ev = json.loads(frame)
-                    ev_type = ev.get("type")
-                    if ev_type == "event":
-                        handle_event(ev)
-                    elif ev_type in ("welcome", "ack", "error"):
-                        print(f"[{ev_type.upper()}] {ev}")
-        except Exception as e:
-            print(f"[Connection Error] {e} — reconnecting in 5s...")
-            await asyncio.sleep(5)
-
-
-async def health_check(request):
-    return web.Response(text="Damietta AIS Monitor is running")
-
-
-async def main():
-    port = int(os.getenv("PORT", "10000"))
-    app = web.Application()
-    app.router.add_get("/", health_check)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    print(f"Health server listening on port {port}")
-
-    await monitor_damietta()
+        await browser.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(run_probe())
